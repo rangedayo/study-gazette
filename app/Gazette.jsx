@@ -5,6 +5,7 @@ import "./gazette.css";
 import { parseInlineMarkdown, inlinePlainText } from "../lib/inline-markdown.mjs";
 import { mergeTableRows } from "../lib/table-layout.mjs";
 import { parseVideoMarkdown, stripVideoMarkdown } from "../lib/video-markdown.mjs";
+import { parsePostHash, encodePostHash, findHeadingId } from "../lib/post-anchor.mjs";
 
 /* 승인된 문서형 디자인. 글·프로젝트 원고는 Notion 동기화 데이터를 그대로 읽는다. */
 const C = {
@@ -78,7 +79,7 @@ const SECTIONS = ["about", "archive", "projects"];
 const encodeRoute = (r) => {
   if (!r || r.name === "home") return "";
   if (r.name === "cat") return "cat:" + encodeURIComponent(r.value);
-  if (r.name === "post") return "post:" + r.id;
+  if (r.name === "post") return encodePostHash(r.id, r.section);
   if (r.name === "project") return "project:" + r.id + (r.section === "records" ? ":records" : "");
   return r.name;
 };
@@ -88,7 +89,7 @@ const decodeRoute = (hash) => {
   if (s === "search") return { name: "archive" };
   if (s === "profile") return { name: "about" };
   if (s.startsWith("cat:")) return { name: "cat", value: decodeURIComponent(s.slice(4)) };
-  if (s.startsWith("post:")) return { name: "post", id: s.slice(5) };
+  if (s.startsWith("post:")) return { name: "post", ...parsePostHash(s.slice(5)) };
   if (s.startsWith("project:")) {
     const [id, section] = s.slice(8).split(":");
     return { name: "project", id, ...(section === "records" ? { section } : {}) };
@@ -445,8 +446,8 @@ function PostCard({ p, goTo }) {
   </RouteLink>;
 }
 
-function TocLinks({ headings, active }) {
-  return headings.map(h => <a key={h.id} href={"#" + h.id} className={active === h.id ? "active" : undefined} aria-current={active === h.id ? "location" : undefined} onClick={e => {
+function TocLinks({ headings, active, hrefFor }) {
+  return headings.map(h => <a key={h.id} href={hrefFor ? hrefFor(h) : "#" + h.id} className={active === h.id ? "active" : undefined} aria-current={active === h.id ? "location" : undefined} onClick={e => {
     e.preventDefault();
     const target = document.getElementById(h.id);
     if (!target) return;
@@ -513,7 +514,12 @@ export default function StudyGazette({ initialContent }) {
 
   /* 브라우저 뒤로/앞으로 가기 ↔ 화면(route) 상태 동기화 (URL 해시 기반) */
   useEffect(() => {
-    const sync = () => { setRoute(decodeRoute(window.location.hash)); window.scrollTo({ top: 0 }); };
+    const sync = () => {
+      const next = decodeRoute(window.location.hash);
+      setRoute(next);
+      // 소제목 주소는 아래 이동 효과가 위치를 맞추므로 맨 위로 올리지 않는다(두 스크롤이 서로 덮어쓰지 않게).
+      if (!(next.name === "post" && next.section)) window.scrollTo({ top: 0 });
+    };
     sync(); // 새로고침/직접진입 시 해시로부터 화면 복원
     window.addEventListener("popstate", sync);
     window.addEventListener("hashchange", sync);
@@ -619,6 +625,35 @@ export default function StudyGazette({ initialContent }) {
     const frame = requestAnimationFrame(() => document.getElementById("project-records")?.scrollIntoView({ block: "start" }));
     return () => cancelAnimationFrame(frame);
   }, [route, posts]);
+
+  /* #post:<글ID>:<소제목> 주소로 들어오면 그 소제목으로 한 번만 이동한다.
+     글이 1분마다 새로 불러와져도 다시 끌어올리지 않도록, 이동한 route를 기억한다.
+     제목을 못 찾으면 지금처럼 글 맨 위에 머문다. */
+  const sectionJumped = useRef(null);
+  useEffect(() => {
+    if (route.name !== "post" || !route.section || sectionJumped.current === route) return;
+    if (!cur) { sectionJumped.current = route; window.scrollTo({ top: 0, behavior: "instant" }); return; } // 없는 글이면 맨 위에서 안내를 보여 준다.
+    const id = findHeadingId(headings, route.section);
+    const frame = requestAnimationFrame(() => {
+      const target = id && document.getElementById(id);
+      if (!target) { sectionJumped.current = route; window.scrollTo({ top: 0, behavior: "instant" }); return; } // 제목이 없으면 글 맨 위로
+      for (let parent = target.parentElement; parent; parent = parent.parentElement) if (parent.tagName === "DETAILS") parent.open = true;
+      const jump = () => { target.scrollIntoView({ block: "start", behavior: "instant" }); return window.scrollY; };
+      let lastY = jump();
+      sectionJumped.current = route; // 실제로 이동한 뒤에만 기록해, 중간에 취소되면 다음 렌더에서 다시 시도한다.
+      // 위쪽 사진이나 다이어그램이 늦게 그려지면 제목이 밀려난다. 5초 동안은 독자가 직접 스크롤하지 않았을 때만 다시 맞춘다.
+      const body = target.closest(".article-body");
+      if (body && typeof ResizeObserver !== "undefined") {
+        const watcher = new ResizeObserver(() => { if (Math.abs(window.scrollY - lastY) < 4) lastY = jump(); });
+        watcher.observe(body);
+        setTimeout(() => watcher.disconnect(), 5000);
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [route, headings, cur]);
+
+  /* 글 목차 링크 주소를 소제목 주소로 만들어, 오른쪽 클릭으로 바로 복사해 쓸 수 있게 한다. */
+  const postSectionHref = useCallback((h) => "#" + encodeRoute({ name: "post", id: route.id, section: inlinePlainText(h.text) }), [route.id]);
 
   useEffect(() => {
     const shortcut = e => {
@@ -780,7 +815,7 @@ export default function StudyGazette({ initialContent }) {
             <RouteLink to={{ name: "projects" }} goTo={goTo}>Projects</RouteLink><span className="slash">/</span><RouteLink to={{ name: "project", id: postProject.id }} goTo={goTo}>{projectName(postProject)}</RouteLink><span className="slash">/</span><RouteLink to={{ name: "project", id: postProject.id, section: "records" }} goTo={goTo}>{projectRecordsLabel(postProject)}</RouteLink>
           </> : <><RouteLink to={{ name: "cat", value: cur.category }} goTo={goTo}>Study Notes</RouteLink><span className="slash">/</span><RouteLink to={{ name: "cat", value: cur.category }} goTo={goTo}>{cur.category}</RouteLink></>}</div>
           <header className="article-head"><h1 className="article-title">{cur.title}</h1><div className="metadata"><span>{fmt(cur.created || cur.updated)}</span><span className="separator" /><span>{readMin(cur.body)}</span><span className="separator" /><span>{postProject ? projectRecordsLabel(postProject) : "Study Notes"}</span></div></header>
-          {!!headings.length && <details className="mobile-toc"><summary>이 글의 목차</summary><TocLinks headings={headings} active={activeHeading} /></details>}
+          {!!headings.length && <details className="mobile-toc"><summary>이 글의 목차</summary><TocLinks headings={headings} active={activeHeading} hrefFor={postSectionHref} /></details>}
           {cur.thumb && <button className="article-cover" aria-label="글 커버 확대" onClick={() => setLightbox(cur.thumb)}><ProjImage src={cur.thumb} seed={cur.id} alt={cur.title + " 커버"} fit="natural" /></button>}
           <div className="article-body"><Body key={cur.id} text={cur.body} onImg={setLightbox} /></div>
           <div className="post-tags">{(cur.tags || []).map(t => <span className="tag" key={t}>#{t}</span>)}</div>
@@ -792,7 +827,7 @@ export default function StudyGazette({ initialContent }) {
         {((route.name === "post" && !cur) || (route.name === "project" && !curProj)) && <p className="empty-result">기록을 찾을 수 없습니다. <RouteLink to={{ name: "home" }} goTo={goTo}>첫 화면으로 이동</RouteLink></p>}
       </main>
 
-      {reading && !!headings.length && <aside className="toc" aria-label="이 글의 목차"><div className="toc-title">On this page</div><div className="toc-links"><TocLinks headings={headings} active={activeHeading} /></div></aside>}
+      {reading && !!headings.length && <aside className="toc" aria-label="이 글의 목차"><div className="toc-title">On this page</div><div className="toc-links"><TocLinks headings={headings} active={activeHeading} hrefFor={route.name === "post" ? postSectionHref : undefined} /></div></aside>}
       {inCategory && <aside className="category-aside"><strong>{route.value}</strong>{categoryIntro?.topics && <p>{categoryIntro.topics}</p>}<RouteLink to={{ name: "archive" }} goTo={goTo}>필요한 글 검색하기 →</RouteLink></aside>}
     </div>
     <footer className="footer"><span>The Study Gazette</span><span>{studyPosts.length} study notes · {PROJECTS.length} projects</span></footer>
